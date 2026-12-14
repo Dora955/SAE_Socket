@@ -65,6 +65,7 @@ static int envoyer(prise_t prise, const char *message)
         int n = (int)send(prise, message, (int)reste, 0);
         if (n < 0 && interrompu()) continue;
         if (n <= 0) return 0;
+        /* Reprendre au premier octet encore à envoyer si send a fait un envoi partiel. */
         message += n;
         reste -= (size_t)n;
     }
@@ -108,6 +109,8 @@ static int lire_nombre(const char *texte, int max)
 enum { NB_NAVIRES = 5 };
 static const int longueurs[NB_NAVIRES] = {5, 4, 3, 3, 2};
 
+/* Chaque joueur garde sa flotte secrète. Les cases vont de 1 à 100, d'où les tableaux de 101 cases.
+   recus décrit les impacts sur notre flotte et tirs les résultats annoncés par l'adversaire. */
 typedef struct {
     int navire[NB_CASES + 1];
     int intactes[NB_NAVIRES + 1];
@@ -123,12 +126,16 @@ static void placer_flotte(Partie *partie)
         int taille = longueurs[id - 1];
         for (;;) {
             int vertical = rand() % 2;
+            /* Pour un bateau vertical de 5 cases, seules les lignes de départ 0 à 5 conviennent.
+               À l'horizontale, la même limite porte sur la colonne. */
             int ligne = rand() % (vertical ? COTE - taille + 1 : COTE);
             int colonne = rand() % (vertical ? COTE : COTE - taille + 1);
             int debut = ligne * COTE + colonne + 1;
+            /* Deux cases voisines diffèrent de 1 sur une ligne et de 10 sur une colonne. */
             int pas = vertical ? COTE : 1;
             int i = 0;
             while (i < taille && !partie->navire[debut + i * pas]) ++i;
+            /* Une case occupée suffit pour abandonner cet emplacement et en tirer un autre. */
             if (i != taille) continue;
             for (i = 0; i < taille; ++i) partie->navire[debut + i * pas] = id;
             partie->intactes[id] = taille;
@@ -146,6 +153,8 @@ static const char *subir_tir(Partie *partie, int case_no)
         return "rate";
     }
     partie->recus[case_no] = 'X';
+    /* intactes[id] compte les segments encore à toucher sur ce bateau.
+       Au dernier impact, le bateau coule et toute sa coque passe au symbole C. */
     if (--partie->intactes[id] > 0) return "touche";
     --partie->a_flot;
     for (int i = 1; i <= NB_CASES; ++i) {
@@ -213,12 +222,15 @@ static int lire_replique(char *message, int *tir, char *marque)
     char *numero = message + 9;
     char *espace = strchr(numero, ' ');
     if (!espace) return 0;
+    /* Dans « continue 42 touche », on sépare « 42 » de « touche » pour lire
+       la case visée par le serveur et le résultat de notre tir précédent. */
     *espace = '\0';
     *tir = lire_nombre(numero, NB_CASES);
     *marque = marque_bilan(espace + 1);
     return *tir && *marque;
 }
 
+/* Début de la partie : le client joue en premier après réception de « start ». */
 static int jouer(prise_t prise)
 {
     Partie partie = {0};
@@ -229,11 +241,15 @@ static int jouer(prise_t prise)
     }
     placer_flotte(&partie);
     afficher_grilles(&partie);
+    /* Un passage correspond à un tour des deux joueurs. La boucle se termine
+       sur une victoire, un abandon ou une erreur de communication. */
     for (;;) {
         int tir = demander_tir(&partie);
         if (!tir) return EXIT_SUCCESS;
         snprintf(message, sizeof message, "%d\n", tir);
         if (!envoyer(prise, message) || recevoir(prise, message, sizeof message) != 1) break;
+        /* Le serveur annonce 1wins dès que notre tir coule son dernier bateau.
+           La partie se termine avant la riposte. */
         if (!strcmp(message, "1wins")) {
             partie.tirs[tir] = 'C';
             afficher_grilles(&partie);
@@ -243,10 +259,14 @@ static int jouer(prise_t prise)
         int riposte;
         char marque;
         if (!lire_replique(message, &riposte, &marque) || partie.recus[riposte]) break;
+        /* Deux cases peuvent changer : notre tir sur la grille de droite,
+           puis la riposte adverse sur notre flotte à gauche. */
         partie.tirs[tir] = marque;
         const char *bilan = subir_tir(&partie, riposte);
         printf("Tir du serveur : %d (%s)\n", riposte, bilan);
         afficher_grilles(&partie);
+        /* Le client connaît sa propre flotte : il confirme la victoire du serveur
+           par 2wins, ou lui renvoie le bilan de la riposte avant de rejouer. */
         if (!partie.a_flot) {
             if (!envoyer(prise, "2wins\n")) break;
             puts("Victoire du joueur 2 !");
@@ -281,6 +301,8 @@ int main(int argc, char **argv)
 #else
     srand((unsigned int)time(NULL) ^ (unsigned int)getpid());
 #endif
+    /* connect utilise l'IPv4 du serveur sous forme binaire (inet_pton)
+       et le port dans l'ordre des octets du réseau (htons). */
     adresse.sin_family = AF_INET;
     adresse.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, ip, &adresse.sin_addr) != 1) {

@@ -65,6 +65,7 @@ static int envoyer(prise_t prise, const char *message)
         int n = (int)send(prise, message, (int)reste, 0);
         if (n < 0 && interrompu()) continue;
         if (n <= 0) return 0;
+        /* Reprendre au premier octet encore à envoyer si send a fait un envoi partiel. */
         message += n;
         reste -= (size_t)n;
     }
@@ -107,6 +108,8 @@ static int lire_nombre(const char *texte, int max)
 enum { NB_NAVIRES = 5 };
 static const int longueurs[NB_NAVIRES] = {5, 4, 3, 3, 2};
 
+/* Chaque joueur garde sa flotte secrète. Les cases vont de 1 à 100, d'où les tableaux de 101 cases.
+   recus décrit les impacts sur notre flotte et tirs les résultats annoncés par l'adversaire. */
 typedef struct {
     int navire[NB_CASES + 1];
     int intactes[NB_NAVIRES + 1];
@@ -122,12 +125,16 @@ static void placer_flotte(Partie *partie)
         int taille = longueurs[id - 1];
         for (;;) {
             int vertical = rand() % 2;
+            /* Pour un bateau vertical de 5 cases, seules les lignes de départ 0 à 5 conviennent.
+               À l'horizontale, la même limite porte sur la colonne. */
             int ligne = rand() % (vertical ? COTE - taille + 1 : COTE);
             int colonne = rand() % (vertical ? COTE : COTE - taille + 1);
             int debut = ligne * COTE + colonne + 1;
+            /* Deux cases voisines diffèrent de 1 sur une ligne et de 10 sur une colonne. */
             int pas = vertical ? COTE : 1;
             int i = 0;
             while (i < taille && !partie->navire[debut + i * pas]) ++i;
+            /* Une case occupée suffit pour abandonner cet emplacement et en tirer un autre. */
             if (i != taille) continue;
             for (i = 0; i < taille; ++i) partie->navire[debut + i * pas] = id;
             partie->intactes[id] = taille;
@@ -145,6 +152,8 @@ static const char *subir_tir(Partie *partie, int case_no)
         return "rate";
     }
     partie->recus[case_no] = 'X';
+    /* intactes[id] compte les segments encore à toucher sur ce bateau.
+       Au dernier impact, le bateau coule et toute sa coque passe au symbole C. */
     if (--partie->intactes[id] > 0) return "touche";
     --partie->a_flot;
     for (int i = 1; i <= NB_CASES; ++i) {
@@ -187,12 +196,15 @@ static int piocher(int cases[], int *restantes)
 {
     int indice = rand() % *restantes;
     int numero = cases[indice];
+    /* La dernière case disponible prend la place de celle tirée. Le prochain
+       tirage porte sur une entrée de moins et ne peut plus choisir la case retirée. */
     cases[indice] = cases[--*restantes];
     return numero;
 }
 
 static void servir_client(prise_t client)
 {
+    /* Chaque connexion démarre avec deux grilles vierges et une nouvelle pioche. */
     Partie partie = {0};
     char message[TAILLE_MSG];
     int cases[NB_CASES];
@@ -210,6 +222,7 @@ static void servir_client(prise_t client)
         }
         const char *bilan = subir_tir(&partie, tir);
         printf("Tir du client : %d (%s)\n", tir, bilan);
+        /* Si le dernier bateau du serveur a coulé, le client gagne avant toute riposte. */
         if (!partie.a_flot) {
             if (!envoyer(client, "1wins\n")) return;
             afficher_grilles(&partie);
@@ -217,9 +230,13 @@ static void servir_client(prise_t client)
             return;
         }
 
+        /* Exemple : « continue 42 touche » annonce que le serveur tire en 42
+           et que le tir précédent du client a touché un bateau du serveur. */
         int riposte = piocher(cases, &restantes);
         snprintf(message, sizeof message, "continue %d %s\n", riposte, bilan);
         if (!envoyer(client, message) || recevoir(client, message, sizeof message) != 1) return;
+        /* Seul le client connaît sa flotte. Sa réponse donne le résultat de
+           notre riposte, ou 2wins si nous venons de couler son dernier bateau. */
         if (!strcmp(message, "2wins")) {
             partie.tirs[riposte] = 'C';
             afficher_grilles(&partie);
@@ -270,6 +287,8 @@ int main(int argc, char **argv)
 #endif
     adresse.sin_family = AF_INET;
     adresse.sin_port = htons((unsigned short)port);
+    /* bind associe le socket au port sur toutes les interfaces IPv4 locales.
+       listen le met en écoute ; accept fournira un autre socket pour la partie. */
     adresse.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(ecoute, (const struct sockaddr *)&adresse, sizeof adresse) != 0 ||
         listen(ecoute, 5) != 0) {
